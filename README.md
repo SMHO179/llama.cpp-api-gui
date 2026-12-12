@@ -31,6 +31,11 @@ pip install -r requirements.txt
 
 Start your llama.cpp server, then run the application.
 
+for example :
+```bash
+llama server -hf Qwen/Qwen3-8B-GGUF:Q4_K_M -ngl 20 -c 8192 --port 1234
+```
+
 ## Fonts
 
 This project uses **AradVf**, a Persian variable typeface, to provide a better Persian typography experience.
