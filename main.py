@@ -2,6 +2,10 @@
 import sys
 import html
 import requests
+import markdown
+import bleach
+
+from urllib.parse import urlsplit, urlunsplit
 
 from PyQt6.QtCore import QThread, pyqtSignal, Qt
 from PyQt6.QtGui import QFont
@@ -11,7 +15,7 @@ from PyQt6.QtWidgets import (
     QWidget,
     QVBoxLayout,
     QHBoxLayout,
-    QTextEdit,
+    QTextBrowser,
     QPlainTextEdit,
     QPushButton,
     QLabel,
@@ -20,107 +24,246 @@ from PyQt6.QtWidgets import (
 )
 
 
-# --------------------------------------------------
-# Default API Configuration
-# --------------------------------------------------
+# ==================================================
+# APPLICATION CONFIGURATION
+# ==================================================
 
 API_URL = "http://127.0.0.1:8080/v1/chat/completions"
 MODEL = "local-model"
 
-SYSTEM_PROMPT = "You are a helpful AI assistant."
+SYSTEM_PROMPT = """
+You are a helpful AI assistant.
+Answer in the language used by the user.
+Use Markdown formatting when appropriate.
+For code, always use fenced code blocks.
+"""
+
+# Generation parameters
+GENERATION_CONFIG = {
+    "temperature": 0.7,
+    "top_p": 0.9,
+    "top_k": 40,
+    "min_p": 0.05,
+    "repeat_penalty": 1.1,
+    "max_tokens": 1024,
+}
+
+# Approximate context budget.
+# This is NOT the actual llama.cpp context size.
+CONTEXT_BUDGET = 8192
+
+# Reserve tokens for the model response.
+RESPONSE_RESERVE = GENERATION_CONFIG["max_tokens"]
 
 
-# --------------------------------------------------
-# Chat Worker
-# Handles API requests in a separate thread
-# --------------------------------------------------
+# ==================================================
+# MARKDOWN ENGINE
+# ==================================================
+
+# Allowed HTML tags after Markdown conversion.
+# This prevents arbitrary HTML from being displayed.
+ALLOWED_TAGS = set(bleach.sanitizer.ALLOWED_TAGS) | {
+    "p", "pre", "code",
+    "h1", "h2", "h3", "h4",
+    "hr", "br",
+    "blockquote",
+    "table", "thead", "tbody",
+    "tr", "th", "td",
+    "ul", "ol", "li",
+    "del", "input",
+}
+
+ALLOWED_ATTRIBUTES = {
+    "a": ["href", "title"],
+    "code": ["class"],
+    "pre": ["class"],
+    "input": ["type", "checked", "disabled"],
+}
+
+
+def render_markdown(content):
+    """
+    Convert Markdown into safe HTML.
+
+    Supports:
+    - Headings
+    - Bold and italic text
+    - Lists
+    - Tables
+    - Blockquotes
+    - Fenced code blocks
+    - Links
+    """
+
+    # Convert Markdown to HTML.
+    converted = markdown.markdown(
+        content,
+        extensions=[
+            "fenced_code",
+            "tables",
+            "sane_lists",
+        ],
+    )
+
+    # Remove potentially unsafe HTML.
+    safe_html = bleach.clean(
+        converted,
+        tags=ALLOWED_TAGS,
+        attributes=ALLOWED_ATTRIBUTES,
+        protocols={"http", "https", "mailto"},
+        strip=True,
+    )
+
+    # Add target-independent styling through CSS.
+    return safe_html
+
+
+# ==================================================
+# CONTEXT MANAGER
+# ==================================================
+
+def estimate_tokens(text):
+    """
+    Rough token estimation.
+
+    This is only an approximation.
+    Actual token counts depend on the model tokenizer.
+    """
+
+    return max(1, len(text) // 4)
+
+
+def trim_messages(messages):
+    """
+    Reduce conversation history when it exceeds
+    the configured approximate context budget.
+
+    The system prompt is always preserved.
+
+    Old user/assistant message pairs are removed first.
+    """
+
+    result = list(messages)
+
+    available_budget = (
+        CONTEXT_BUDGET - RESPONSE_RESERVE
+    )
+
+    def total_tokens():
+        return sum(
+            estimate_tokens(message["content"])
+            for message in result
+        )
+
+    while total_tokens() > available_budget:
+
+        # Preserve the system prompt.
+        if len(result) <= 3:
+            break
+
+        # Remove the oldest user/assistant pair.
+        if (
+            result[1]["role"] == "user"
+            and result[2]["role"] == "assistant"
+        ):
+            del result[1:3]
+        else:
+            del result[1]
+
+    return result
+
+
+# ==================================================
+# CHAT WORKER
+# ==================================================
 
 class ChatWorker(QThread):
 
-    # Signals used to communicate with the main UI thread
     finished_response = pyqtSignal(str)
     error = pyqtSignal(str)
 
     def __init__(self, api_url, model, messages):
         super().__init__()
 
-        # Store request configuration locally.
-        # Avoid using global variables.
         self.api_url = api_url
         self.model = model
         self.messages = messages
 
     def run(self):
-        """
-        Send a chat completion request to llama.cpp.
-
-        This method runs inside a separate thread,
-        so the main GUI remains responsive.
-        """
 
         try:
-            response = requests.post(
-                self.api_url,
-                json={
+            # Create an isolated HTTP session.
+            with requests.Session() as session:
+
+                payload = {
                     "model": self.model,
                     "messages": self.messages,
-                    "temperature": 0.7,
-                    "max_tokens": 2048,
+                    **GENERATION_CONFIG,
                     "stream": False,
-                },
-                timeout=(10, 300),
-            )
+                }
 
-            # Raise an exception for HTTP errors
-            response.raise_for_status()
+                response = session.post(
+                    self.api_url,
+                    json=payload,
+                    timeout=(10, 300),
+                )
 
-            # Parse the JSON response
-            data = response.json()
+                response.raise_for_status()
 
-            # Validate the response structure
+                data = response.json()
+
             choices = data.get("choices")
 
             if not isinstance(choices, list) or not choices:
-                raise ValueError("No choices found in API response.")
+                raise ValueError(
+                    "The API returned no choices."
+                )
 
             message = choices[0].get("message", {})
-
             answer = message.get("content")
 
             if not isinstance(answer, str):
-                raise ValueError("Invalid or missing message content.")
+                raise ValueError(
+                    "Invalid response content."
+                )
 
             self.finished_response.emit(answer)
 
         except requests.Timeout:
             self.error.emit(
                 "Request timed out.\n"
-                "The model may be taking too long to respond."
+                "The model took too long to respond."
             )
 
         except requests.ConnectionError:
             self.error.emit(
-                "Cannot connect to llama.cpp server.\n"
-                "Make sure the server is running."
+                "Cannot connect to llama.cpp.\n"
+                "Check whether the server is running."
             )
 
         except requests.HTTPError as e:
+
+            details = ""
+
+            if e.response is not None:
+                details = e.response.text[:1500]
+
             self.error.emit(
-                f"HTTP Error:\n{e}\n\n"
-                f"Server response:\n{e.response.text[:1000]}"
+                f"HTTP Error:\n{e}\n\n{details}"
             )
 
         except requests.RequestException as e:
-            self.error.emit(f"Request Error:\n{e}")
+            self.error.emit(str(e))
 
         except (ValueError, KeyError, TypeError) as e:
-            self.error.emit(f"Invalid API response:\n{e}")
+            self.error.emit(
+                f"Invalid API response:\n{e}"
+            )
 
 
-# --------------------------------------------------
-# Connection Test Worker
-# Tests the API without blocking the GUI
-# --------------------------------------------------
+# ==================================================
+# CONNECTION WORKER
+# ==================================================
 
 class ConnectionWorker(QThread):
 
@@ -134,12 +277,29 @@ class ConnectionWorker(QThread):
     def run(self):
 
         try:
-            # Convert chat completion URL to models endpoint.
-            # Example:
-            # /v1/chat/completions -> /v1/models
+            parsed = urlsplit(self.api_url)
 
-            base_url = self.api_url.rsplit("/", 2)[0]
-            models_url = base_url + "/models"
+            # Convert /v1/chat/completions into /v1/models.
+            path = parsed.path
+
+            suffix = "/chat/completions"
+
+            if path.endswith(suffix):
+                path = path[:-len(suffix)] + "/models"
+
+            else:
+                raise ValueError(
+                    "Expected an endpoint ending with "
+                    "/chat/completions."
+                )
+
+            models_url = urlunsplit((
+                parsed.scheme,
+                parsed.netloc,
+                path,
+                "",
+                "",
+            ))
 
             response = requests.get(
                 models_url,
@@ -150,13 +310,13 @@ class ConnectionWorker(QThread):
 
             self.success.emit()
 
-        except requests.RequestException as e:
+        except (requests.RequestException, ValueError) as e:
             self.error.emit(str(e))
 
 
-# --------------------------------------------------
-# Main Application Window
-# --------------------------------------------------
+# ==================================================
+# MAIN WINDOW
+# ==================================================
 
 class ChatWindow(QMainWindow):
 
@@ -164,9 +324,8 @@ class ChatWindow(QMainWindow):
         super().__init__()
 
         self.setWindowTitle("llama.cpp-api-gui")
-        self.resize(900, 700)
+        self.resize(1000, 750)
 
-        # Conversation history
         self.messages = [
             {
                 "role": "system",
@@ -174,18 +333,18 @@ class ChatWindow(QMainWindow):
             }
         ]
 
-        # Keep references to active workers.
-        # This prevents workers from being destroyed prematurely.
         self.worker = None
         self.connection_worker = None
 
-        # Track the pending user message.
         self.pending_message = None
+
+        # Store rendered messages separately.
+        self.chat_entries = []
 
         self.init_ui()
 
     # --------------------------------------------------
-    # UI Initialization
+    # UI
     # --------------------------------------------------
 
     def init_ui(self):
@@ -197,8 +356,7 @@ class ChatWindow(QMainWindow):
         layout.setContentsMargins(20, 20, 20, 20)
         layout.setSpacing(12)
 
-        # ---------------- Header ----------------
-
+        # Header
         header = QHBoxLayout()
 
         title = QLabel("llama.cpp-api-gui")
@@ -215,15 +373,14 @@ class ChatWindow(QMainWindow):
 
         layout.addLayout(header)
 
-        # ---------------- API Settings ----------------
-
+        # API settings
         settings = QHBoxLayout()
 
         self.api_input = QLineEdit(API_URL)
         self.api_input.setPlaceholderText("API URL")
 
         self.model_input = QLineEdit(MODEL)
-        self.model_input.setPlaceholderText("Model name")
+        self.model_input.setPlaceholderText("Model")
 
         self.test_button = QPushButton("Test")
         self.test_button.clicked.connect(
@@ -236,25 +393,29 @@ class ChatWindow(QMainWindow):
 
         layout.addLayout(settings)
 
-        # ---------------- Chat History ----------------
-
-        self.chat = QTextEdit()
+        # Chat history
+        self.chat = QTextBrowser()
+        self.chat.setOpenExternalLinks(True)
+        self.chat.setOpenLinks(True)
         self.chat.setReadOnly(True)
+
         self.chat.setPlaceholderText(
             "Conversation starts here..."
         )
 
         layout.addWidget(self.chat, 1)
 
-        # ---------------- Message Input ----------------
-
+        # Input
         input_layout = QHBoxLayout()
 
         self.input = QPlainTextEdit()
         self.input.setPlaceholderText(
             "پیامت را بنویس..."
         )
-        self.input.setMaximumHeight(100)
+        self.input.setMaximumHeight(110)
+        self.input.setLayoutDirection(
+            Qt.LayoutDirection.RightToLeft
+        )
 
         self.send_button = QPushButton("Send")
         self.send_button.setMinimumWidth(100)
@@ -268,15 +429,14 @@ class ChatWindow(QMainWindow):
 
         layout.addLayout(input_layout)
 
-        # ---------------- Application Style ----------------
-
+        # Styling
         self.setStyleSheet("""
             QMainWindow, QWidget {
                 background-color: #18181b;
                 color: #e4e4e7;
             }
 
-            QTextEdit, QPlainTextEdit, QLineEdit {
+            QTextBrowser, QPlainTextEdit, QLineEdit {
                 background-color: #27272a;
                 border: 1px solid #3f3f46;
                 border-radius: 8px;
@@ -303,40 +463,113 @@ class ChatWindow(QMainWindow):
             }
         """)
 
-        # Set RTL direction for text input
-        self.input.setLayoutDirection(Qt.LayoutDirection.RightToLeft)
+        # Markdown document styling.
+        self.chat.document().setDefaultStyleSheet("""
+            body {
+                color: #e4e4e7;
+                font-family: AradVF;
+                font-size: 10pt;
+            }
+
+            h1, h2, h3, h4 {
+                color: #fafafa;
+            }
+
+            p, li, blockquote {
+                line-height: 1.5;
+            }
+
+            a {
+                color: #60a5fa;
+            }
+
+            pre {
+                background-color: #09090b;
+                border: 1px solid #3f3f46;
+                border-radius: 8px;
+                padding: 10px;
+                direction: ltr;
+            }
+
+            code {
+                background-color: #3f3f46;
+                color: #a5f3fc;
+                font-family: Consolas;
+            }
+
+            pre code {
+                background-color: transparent;
+                color: #e4e4e7;
+            }
+
+            blockquote {
+                border-left: 3px solid #71717a;
+                padding-left: 10px;
+                color: #a1a1aa;
+            }
+
+            table {
+                border-collapse: collapse;
+            }
+
+            th, td {
+                border: 1px solid #52525b;
+                padding: 6px;
+            }
+
+            th {
+                background-color: #3f3f46;
+            }
+
+            hr {
+                border: 1px solid #3f3f46;
+            }
+        """)
 
     # --------------------------------------------------
-    # Chat Message Rendering
+    # Markdown Message Rendering
     # --------------------------------------------------
 
     def append_message(self, role, content):
-        """
-        Display a message in the chat history.
-
-        html.escape() prevents user/model text from
-        being interpreted as HTML markup.
-        """
 
         if role == "user":
-            color = "#60a5fa"
             name = "You"
+            color = "#60a5fa"
 
         else:
-            color = "#4ade80"
             name = "Assistant"
+            color = "#4ade80"
 
-        # Escape HTML-sensitive characters
-        safe_content = html.escape(content)
+        # Convert Markdown to safe HTML.
+        rendered_content = render_markdown(content)
 
-        # Preserve line breaks and whitespace
-        self.chat.append(
-            f'<p style="color:{color}; font-weight:bold;">'
-            f'{name}</p>'
-            f'<p style="white-space:pre-wrap;">'
-            f'{safe_content}</p>'
-            '<hr style="border:1px solid #3f3f46;">'
+        # Escape the message title separately.
+        safe_name = html.escape(name)
+
+        # Save the message for rebuilding the document.
+        self.chat_entries.append(
+            f"""
+            <div>
+                <p style="color:{color}; font-weight:bold;">
+                    {safe_name}
+                </p>
+                <div>{rendered_content}</div>
+                <hr/>
+            </div>
+            """
         )
+
+        # Rebuild the document.
+        # This is simple and suitable for small conversations.
+        self.chat.setHtml(
+            "<html><body>"
+            + "".join(self.chat_entries)
+            + "</body></html>"
+        )
+
+        # Scroll to the latest message.
+        scrollbar = self.chat.verticalScrollBar()
+        scrollbar.setValue(scrollbar.maximum())
 
     # --------------------------------------------------
     # Send Message
@@ -346,40 +579,44 @@ class ChatWindow(QMainWindow):
 
         text = self.input.toPlainText().strip()
 
-        # Ignore empty messages
         if not text:
             return
 
-        # Prevent multiple simultaneous requests
         if self.worker and self.worker.isRunning():
             return
 
         api_url = self.api_input.text().strip()
         model = self.model_input.text().strip()
 
-        # Validate configuration
         if not api_url or not model:
             QMessageBox.warning(
                 self,
                 "Invalid Settings",
-                "API URL and model name are required.",
+                "API URL and model are required.",
             )
             return
 
-        # Keep a copy of the message.
-        # It will be committed to history only after success.
         self.pending_message = {
             "role": "user",
             "content": text,
         }
 
-        # Display the user message
+        # Show user message immediately.
         self.append_message("user", text)
 
-        # Clear input
         self.input.clear()
 
-        # Disable controls during generation
+        # Build a temporary request history.
+        # The permanent history changes only after success.
+        request_messages = (
+            self.messages + [self.pending_message]
+        )
+
+        # Optimize context size.
+        request_messages = trim_messages(
+            request_messages
+        )
+
         self.send_button.setEnabled(False)
         self.test_button.setEnabled(False)
 
@@ -388,18 +625,12 @@ class ChatWindow(QMainWindow):
             "color: #facc15;"
         )
 
-        # Create worker with current settings
-        request_messages = (
-            self.messages + [self.pending_message]
-        )
-
         self.worker = ChatWorker(
             api_url,
             model,
             request_messages,
         )
 
-        # Connect worker signals
         self.worker.finished_response.connect(
             self.on_response
         )
@@ -412,31 +643,35 @@ class ChatWindow(QMainWindow):
             self.on_finished
         )
 
-        # Start background execution
         self.worker.start()
 
     # --------------------------------------------------
-    # Successful API Response
+    # Successful Response
     # --------------------------------------------------
 
     def on_response(self, answer):
 
-        # Commit user message only after successful response
-        self.messages.append(self.pending_message)
+        # Store the user message.
+        self.messages.append(
+            self.pending_message
+        )
 
-        # Save assistant response
+        # Store the assistant response.
         self.messages.append({
             "role": "assistant",
             "content": answer,
         })
 
-        # Display response
-        self.append_message("assistant", answer)
+        # Display Markdown response.
+        self.append_message(
+            "assistant",
+            answer,
+        )
 
         self.pending_message = None
 
     # --------------------------------------------------
-    # API Error Handler
+    # Error Handling
     # --------------------------------------------------
 
     def on_error(self, message):
@@ -447,10 +682,20 @@ class ChatWindow(QMainWindow):
             message,
         )
 
-        # Restore failed message to input
+        # Restore the failed message.
         if self.pending_message:
             self.input.setPlainText(
                 self.pending_message["content"]
+            )
+
+        # Remove the failed message from visual history.
+        if self.chat_entries:
+            self.chat_entries.pop()
+
+            self.chat.setHtml(
+                "<html><body>"
+                + "".join(self.chat_entries)
+                + "</body></html>"
             )
 
         self.pending_message = None
@@ -461,7 +706,7 @@ class ChatWindow(QMainWindow):
         )
 
     # --------------------------------------------------
-    # Worker Finished
+    # Worker Completion
     # --------------------------------------------------
 
     def on_finished(self):
@@ -469,7 +714,6 @@ class ChatWindow(QMainWindow):
         self.send_button.setEnabled(True)
         self.test_button.setEnabled(True)
 
-        # Update status only if no error occurred
         if self.status.text() != "● Error":
 
             self.status.setText("● Connected")
@@ -477,26 +721,23 @@ class ChatWindow(QMainWindow):
                 "color: #4ade80;"
             )
 
-        # Release worker reference after completion
         self.worker = None
 
     # --------------------------------------------------
-    # Test API Connection
+    # Connection Test
     # --------------------------------------------------
 
     def test_connection(self):
 
-        if self.connection_worker and self.connection_worker.isRunning():
+        if (
+            self.connection_worker
+            and self.connection_worker.isRunning()
+        ):
             return
 
         url = self.api_input.text().strip()
 
         if not url:
-            QMessageBox.warning(
-                self,
-                "Invalid URL",
-                "Please enter an API URL.",
-            )
             return
 
         self.test_button.setEnabled(False)
@@ -548,9 +789,9 @@ class ChatWindow(QMainWindow):
         self.connection_worker = None
 
 
-# --------------------------------------------------
-# Application Entry Point
-# --------------------------------------------------
+# ==================================================
+# APPLICATION ENTRY POINT
+# ==================================================
 
 if __name__ == "__main__":
 
@@ -562,7 +803,7 @@ if __name__ == "__main__":
 
     app.setFont(font)
 
-    # Create and display main window
+    # Create main window
     window = ChatWindow()
     window.show()
 
