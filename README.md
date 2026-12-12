@@ -45,12 +45,6 @@ Commands are registered in `commands/registry.py`, parsed in
 discovery runs in `workers/api_worker.py`. Adding a command only requires a
 new `Command(...)` registration in `ChatWindow.register_commands()`.
 
-## Tests
-
-```bash
-python -m unittest discover -s tests -v
-```
-
 ## Requirements
 
 - Python 3.11+
