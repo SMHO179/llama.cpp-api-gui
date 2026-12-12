@@ -63,7 +63,7 @@ class ChatWindow(QMainWindow):
     def __init__(self):
         super().__init__()
 
-        self.setWindowTitle("Void AI")
+        self.setWindowTitle("llama.cpp-api-gui")
         self.resize(900, 700)
 
         self.messages = [
